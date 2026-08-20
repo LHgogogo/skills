@@ -131,15 +131,31 @@ ask_secret() {
   printf -v "$key" '%s' "$input"
 }
 
+# _ensure_ignored — keep ENV_FILE out of git. Warns loudly if it's already
+# tracked (secrets would be committed) and appends it to .gitignore otherwise.
+_ensure_ignored() {
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  if git ls-files --error-unmatch "$ENV_FILE" >/dev/null 2>&1; then
+    warn "$ENV_FILE is tracked by git — anything written to it will be committed. Run: git rm --cached $ENV_FILE"
+    return 0
+  fi
+  git check-ignore -q "$ENV_FILE" 2>/dev/null && return 0
+  printf '%s\n' "$ENV_FILE" >> .gitignore
+  note "added $ENV_FILE to .gitignore"
+}
+
 # write_env KEY VALUE — upsert KEY=VALUE into ENV_FILE (creates it; replaces
-# any existing line). Idempotent.
+# any existing line). Idempotent. ENV_FILE holds secrets, so it is created
+# owner-only and kept out of git.
 write_env() {
   local key="$1" value="$2" tmp
-  touch "$ENV_FILE"
+  _ensure_ignored
+  ( umask 077; touch "$ENV_FILE" )
   tmp=$(mktemp)
   grep -vE "^${key}=" "$ENV_FILE" > "$tmp" || true
   printf '%s=%s\n' "$key" "$value" >> "$tmp"
   mv "$tmp" "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
   WRITTEN_ENV+=("$key")
   printf '  %s✓ wrote%s %s → %s\n' "$GREEN" "$RESET" "$key" "$ENV_FILE"
 }

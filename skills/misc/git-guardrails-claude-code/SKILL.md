@@ -15,7 +15,11 @@ Sets up a PreToolUse hook that intercepts and blocks dangerous git commands befo
 - `git branch -D`
 - `git checkout .` / `git restore .`
 
+Matching ignores extra whitespace and leading git options, so `git   push` and `git -C dir push` are blocked too.
+
 When blocked, Claude sees a message telling it that it does not have authority to access these commands.
+
+The hook needs `jq` to read the command out of the hook payload, and fails closed: if `jq` is missing or the payload can't be read, the command is blocked rather than run unchecked.
 
 ## Steps
 
