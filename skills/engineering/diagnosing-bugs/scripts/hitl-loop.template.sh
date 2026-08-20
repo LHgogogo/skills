@@ -14,15 +14,27 @@
 
 set -euo pipefail
 
-step() {
-  printf '\n>>> %s\n' "$1"
-  read -r -p "    [Enter when done] " _
+die() {
+  printf '\nerror: %s\n' "$1" >&2
+  exit 1
 }
 
+step() {
+  printf '\n>>> %s\n' "$1"
+  read -r -p "    [Enter when done] " _ \
+    || die "no input available (stdin closed) — run this script in an interactive terminal."
+}
+
+# capture VAR "question" — an unanswered question would leave VAR unset and the
+# final report incomplete, so keep asking until we get a non-empty answer.
 capture() {
-  local var="$1" question="$2" answer
+  local var="$1" question="$2" answer=""
   printf '\n>>> %s\n' "$question"
-  read -r -p "    > " answer
+  while [[ -z "$answer" ]]; do
+    read -r -p "    > " answer \
+      || die "no input available (stdin closed) — run this script in an interactive terminal."
+    if [[ -z "$answer" ]]; then printf '    (an answer is required)\n'; fi
+  done
   printf -v "$var" '%s' "$answer"
 }
 
