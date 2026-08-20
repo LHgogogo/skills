@@ -17,6 +17,8 @@ Sets up a PreToolUse hook that intercepts and blocks dangerous git commands befo
 
 When blocked, Claude sees a message telling it that it does not have authority to access these commands.
 
+The hook fails closed: if it can't read the command it was given (no `jq` on `PATH`, unreadable stdin, hook input without `.tool_input.command`), it blocks and says why rather than letting the command through. `jq` is therefore a prerequisite — install it before installing the hook.
+
 ## Steps
 
 ### 1. Ask scope
@@ -93,3 +95,11 @@ echo '{"tool_input":{"command":"git push origin main"}}' | <path-to-script>
 ```
 
 Should exit with code 2 and print a BLOCKED message to stderr.
+
+Also check it fails closed rather than allowing everything when its input can't be read:
+
+```bash
+echo 'not json' | <path-to-script>
+```
+
+Should also exit 2, naming the parse failure.

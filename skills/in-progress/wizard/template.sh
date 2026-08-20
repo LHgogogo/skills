@@ -68,50 +68,83 @@ step() { printf '  %s•%s %s\n' "$BLUE" "$RESET" "$1"; }
 note() { printf '  %s%s%s\n' "$DIM" "$1" "$RESET"; }
 warn() { printf '  %s⚠ %s%s\n' "$YELLOW" "$1" "$RESET"; }
 
+# die "..." — abort the wizard with a message. Values already written to
+# ENV_FILE stay written, so a re-run picks up where this one stopped.
+die() {
+  printf '\n  %s✗ %s%s\n\n' "$RED" "$1" "$RESET" >&2
+  exit 1
+}
+
 # open_url URL — open in the human's browser, cross-platform incl. WSL.
 open_url() {
-  local url="$1"
+  local url="$1" err
   printf '  %s↗ opening%s %s\n' "$GREEN" "$RESET" "$url"
-  { if   command -v wslview     >/dev/null 2>&1; then wslview "$url"
-    elif command -v explorer.exe >/dev/null 2>&1; then explorer.exe "$url"
-    elif command -v xdg-open    >/dev/null 2>&1; then xdg-open "$url"
-    elif command -v open        >/dev/null 2>&1; then open "$url"
-    else warn "couldn't open a browser — visit it manually: $url"; fi
-  } >/dev/null 2>&1 || warn "couldn't open a browser — visit it manually: $url"
+  err=$({ if   command -v wslview     >/dev/null 2>&1; then wslview "$url"
+          elif command -v explorer.exe >/dev/null 2>&1; then explorer.exe "$url"
+          elif command -v xdg-open    >/dev/null 2>&1; then xdg-open "$url"
+          elif command -v open        >/dev/null 2>&1; then open "$url"
+          else echo 'no browser opener found'; exit 1; fi
+        } 2>&1 >/dev/null) \
+    || warn "couldn't open a browser (${err:-unknown error}) — visit it manually: $url"
+}
+
+# _read_or_die — read a line into $1, aborting if stdin is exhausted. A wizard
+# with nobody at the keyboard must stop, not accept a stream of empty answers.
+_read_or_die() {
+  local var="$1"; shift
+  read -r "$@" "${var?}" \
+    || die "no input available (stdin closed) — run this wizard in an interactive terminal."
 }
 
 # pause "msg" — wait for the human to confirm they've done the manual part.
 pause() {
   printf '  %s%s%s ' "$DIM" "${1:-Press Enter to continue}" "$RESET"
-  read -r _ || true
+  _read_or_die _
 }
 
 # confirm "question" — y/N gate; returns success on yes.
 confirm() {
   local reply=""
   printf '  %s? %s [y/N] ' "$YELLOW" "$1"
-  read -r reply || true
+  _read_or_die reply
   [[ "$reply" =~ ^[Yy] ]]
 }
 
-# _existing KEY — current value of KEY in ENV_FILE, if any.
+# _existing KEY — current value of KEY in ENV_FILE. Returns 1 when the key is
+# absent and 2 when ENV_FILE exists but can't be read; callers must not treat
+# the latter as "absent", or we'd overwrite values we merely failed to see.
 _existing() {
   [[ -f "$ENV_FILE" ]] || return 1
-  local line; line=$(grep -E "^${1}=" "$ENV_FILE" | tail -n1) || return 1
-  printf '%s' "${line#*=}"
+  local lines status
+  lines=$(grep -E "^${1}=" "$ENV_FILE"); status=$?
+  if (( status > 1 )); then
+    printf 'couldn'\''t read %s (grep exited %s)\n' "$ENV_FILE" "$status" >&2
+    return 2
+  fi
+  (( status == 1 )) && return 1
+  local last="${lines##*$'\n'}"
+  printf '%s' "${last#*=}"
+}
+
+# _current KEY — $(_existing) with the read error escalated instead of hidden.
+_current() {
+  local value status
+  value=$(_existing "$1"); status=$?
+  (( status > 1 )) && die "can't read existing values from $ENV_FILE — fix that and re-run."
+  printf '%s' "$value"
 }
 
 # ask KEY "Prompt" — read a value into $KEY. Offers the existing .env value as
 # a default on re-runs (Enter keeps it). Visible input (non-secret).
 ask() {
   local key="$1" prompt="$2" current input
-  current=$(_existing "$key" || true)
+  current=$(_current "$key")
   if [[ -n "$current" ]]; then
     printf '  %s%s%s %s[Enter keeps current]%s ' "$BOLD" "$prompt" "$RESET" "$DIM" "$RESET"
   else
     printf '  %s%s%s ' "$BOLD" "$prompt" "$RESET"
   fi
-  read -r input || true
+  _read_or_die input
   [[ -z "$input" && -n "$current" ]] && input="$current"
   printf -v "$key" '%s' "$input"
 }
@@ -119,13 +152,13 @@ ask() {
 # ask_secret KEY "Prompt" — like ask, but input is hidden.
 ask_secret() {
   local key="$1" prompt="$2" current input
-  current=$(_existing "$key" || true)
+  current=$(_current "$key")
   if [[ -n "$current" ]]; then
     printf '  %s%s%s %s[Enter keeps current]%s ' "$BOLD" "$prompt" "$RESET" "$DIM" "$RESET"
   else
     printf '  %s%s%s ' "$BOLD" "$prompt" "$RESET"
   fi
-  read -rs input || true
+  _read_or_die input -s
   printf '\n'
   [[ -z "$input" && -n "$current" ]] && input="$current"
   printf -v "$key" '%s' "$input"
@@ -134,12 +167,20 @@ ask_secret() {
 # write_env KEY VALUE — upsert KEY=VALUE into ENV_FILE (creates it; replaces
 # any existing line). Idempotent.
 write_env() {
-  local key="$1" value="$2" tmp
-  touch "$ENV_FILE"
-  tmp=$(mktemp)
-  grep -vE "^${key}=" "$ENV_FILE" > "$tmp" || true
-  printf '%s=%s\n' "$key" "$value" >> "$tmp"
-  mv "$tmp" "$ENV_FILE"
+  local key="$1" value="$2" tmp status
+  touch "$ENV_FILE" || die "couldn't create $ENV_FILE."
+  tmp=$(mktemp) || die "couldn't create a temp file to rewrite $ENV_FILE."
+  # grep exits 1 when no other keys are present (fine) but >1 on a read error —
+  # writing $tmp back then would silently truncate the file.
+  grep -vE "^${key}=" "$ENV_FILE" > "$tmp"; status=$?
+  if (( status > 1 )); then
+    rm -f "$tmp"
+    die "couldn't read $ENV_FILE (grep exited $status) — refusing to rewrite it."
+  fi
+  printf '%s=%s\n' "$key" "$value" >> "$tmp" \
+    || { rm -f "$tmp"; die "couldn't write the new value for $key."; }
+  mv "$tmp" "$ENV_FILE" \
+    || { rm -f "$tmp"; die "couldn't move the rewritten file over $ENV_FILE."; }
   WRITTEN_ENV+=("$key")
   printf '  %s✓ wrote%s %s → %s\n' "$GREEN" "$RESET" "$key" "$ENV_FILE"
 }
@@ -147,37 +188,45 @@ write_env() {
 # set_secret NAME VALUE — set a GitHub Actions repo secret via gh. Falls back
 # to a warning (and records it) if gh is unavailable or unauthenticated.
 set_secret() {
-  local name="$1" value="$2"
-  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-    if printf '%s' "$value" | gh secret set "$name" >/dev/null 2>&1; then
-      WRITTEN_SECRET+=("$name")
-      printf '  %s✓ set%s GitHub secret %s\n' "$GREEN" "$RESET" "$name"
-      return
-    fi
+  local name="$1" value="$2" reason err
+  if ! command -v gh >/dev/null 2>&1; then
+    reason="gh is not installed"
+  elif ! err=$(gh auth status 2>&1 >/dev/null); then
+    reason="gh is not authenticated: ${err:-unknown error}"
+  elif ! err=$(printf '%s' "$value" | gh secret set "$name" 2>&1 >/dev/null); then
+    reason="gh secret set failed: ${err:-unknown error}"
+  else
+    WRITTEN_SECRET+=("$name")
+    printf '  %s✓ set%s GitHub secret %s\n' "$GREEN" "$RESET" "$name"
+    return
   fi
-  SKIPPED+=("GitHub secret $name (set it manually: gh secret set $name)")
-  warn "skipped GitHub secret $name — gh not ready; set it later"
+  SKIPPED+=("GitHub secret $name — $reason (set it manually: gh secret set $name)")
+  warn "skipped GitHub secret $name — $reason; set it later"
 }
 
 # set_var NAME VALUE — set a GitHub Actions repo variable (non-secret).
 set_var() {
-  local name="$1" value="$2"
-  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-    if gh variable set "$name" --body "$value" >/dev/null 2>&1; then
-      printf '  %s✓ set%s GitHub variable %s\n' "$GREEN" "$RESET" "$name"
-      return
-    fi
+  local name="$1" value="$2" reason err
+  if ! command -v gh >/dev/null 2>&1; then
+    reason="gh is not installed"
+  elif ! err=$(gh auth status 2>&1 >/dev/null); then
+    reason="gh is not authenticated: ${err:-unknown error}"
+  elif ! err=$(gh variable set "$name" --body "$value" 2>&1 >/dev/null); then
+    reason="gh variable set failed: ${err:-unknown error}"
+  else
+    printf '  %s✓ set%s GitHub variable %s\n' "$GREEN" "$RESET" "$name"
+    return
   fi
-  SKIPPED+=("GitHub variable $name")
-  warn "skipped GitHub variable $name — gh not ready; set it later"
+  SKIPPED+=("GitHub variable $name — $reason")
+  warn "skipped GitHub variable $name — $reason; set it later"
 }
 
 # finish — clear, then a closing summary of everything configured.
 finish() {
   _clear
   printf '\n%s%s  ✓ Setup complete%s\n' "$BOLD" "$GREEN" "$RESET"
-  (( ${#WRITTEN_ENV[@]} ))    && note "wrote ${#WRITTEN_ENV[@]} value(s) to $ENV_FILE: ${WRITTEN_ENV[*]}"
-  (( ${#WRITTEN_SECRET[@]} )) && note "set ${#WRITTEN_SECRET[@]} GitHub secret(s): ${WRITTEN_SECRET[*]}"
+  if (( ${#WRITTEN_ENV[@]} ));    then note "wrote ${#WRITTEN_ENV[@]} value(s) to $ENV_FILE: ${WRITTEN_ENV[*]}"; fi
+  if (( ${#WRITTEN_SECRET[@]} )); then note "set ${#WRITTEN_SECRET[@]} GitHub secret(s): ${WRITTEN_SECRET[*]}"; fi
   if (( ${#SKIPPED[@]} )); then
     printf '\n'; warn "still to do by hand:"
     for s in "${SKIPPED[@]}"; do note "  - $s"; done
